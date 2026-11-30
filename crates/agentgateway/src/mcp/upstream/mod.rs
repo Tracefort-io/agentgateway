@@ -198,10 +198,11 @@ pub enum UpstreamError {
 		was_tool_call: bool,
 		downstream_modern: bool,
 	},
-	/// A client notification the request-phase mcpGuardrails hook rejected. A
-	/// notification has no id, so the rejection cannot be a JSON-RPC response.
-	#[error("mcpGuardrails rejected notification: {}", .0.message)]
-	McpGuardrailsNotification(rmcp::ErrorData),
+	/// A client message without a JSON-RPC id (a notification, or the session
+	/// DELETE or stream GET) the request-phase mcpGuardrails hook rejected; the
+	/// rejection cannot be a JSON-RPC response.
+	#[error("mcpGuardrails rejected: {}", .0.message)]
+	McpGuardrailsWithoutId(rmcp::ErrorData),
 	#[error("invalid request: {0}")]
 	InvalidRequest(String),
 	/// A server-side availability/capability gap. Distinct from `InvalidRequest`,

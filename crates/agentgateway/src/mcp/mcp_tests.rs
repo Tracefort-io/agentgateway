@@ -10108,6 +10108,194 @@ async fn mcp_guardrails_rejected_notification_is_not_forwarded() {
 	);
 }
 
+// A policy server that marks each upstream request with the method it decided
+// and removes the secret header, and rejects the methods in `deny`.
+async fn session_guardrails_proxy(
+	deny: &'static [&'static str],
+) -> (
+	reqwest::Client,
+	String,
+	HeaderCapture,
+	crate::test_helpers::MockInstance,
+	MockServer,
+	TestBind,
+) {
+	use protos::ext_mcp::authorization_error::Code;
+
+	use crate::test_helpers::extmcpmock::{
+		closure_mock, pass_request_with, pass_response, reject_request,
+	};
+
+	let extmcp_mock = closure_mock(
+		move |req| {
+			if deny.contains(&req.method.as_str()) {
+				reject_request(Code::PermissionDenied, "denied by mock")
+			} else {
+				pass_request_with(
+					vec![("x-guardrail-method", req.method.clone())],
+					vec!["x-agent-secret"],
+					None,
+				)
+			}
+		},
+		|_| pass_response(),
+	)
+	.spawn()
+	.await;
+	let (mock, captured) = mock_streamable_http_server_with_capture(true).await;
+	let (bind, io) = setup_proxy_policies(
+		&mock,
+		true,
+		false,
+		vec![guardrails_test_support::policy_with(
+			extmcp_mock.address,
+			guardrails::FailureMode::FailClosed,
+			every_method_in_request_phase(),
+			std::collections::HashMap::new(),
+		)],
+	)
+	.await;
+	(
+		reqwest::Client::new(),
+		format!("http://{io}/mcp"),
+		captured,
+		extmcp_mock,
+		mock,
+		bind,
+	)
+}
+
+// The upstream requests the policy server marked with `method`.
+fn upstream_requests_for(captured: &HeaderCapture, method: &str) -> Vec<http::HeaderMap> {
+	captured
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|h| h.get("x-guardrail-method").map(|v| v.as_bytes()) == Some(method.as_bytes()))
+		.cloned()
+		.collect()
+}
+
+#[tokio::test]
+async fn mcp_guardrails_session_delete_runs_request_hook() {
+	let (client, url, captured, _ext, _mock, _bind) = session_guardrails_proxy(&[]).await;
+	let session = raw_initialize(&client, &url).await;
+
+	let resp = client
+		.delete(&url)
+		.header("mcp-session-id", &session)
+		.header("x-agent-secret", "s3cret")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+	let deletes = upstream_requests_for(&captured, mcp::SESSION_DELETE_METHOD);
+	assert_eq!(
+		deletes.len(),
+		1,
+		"the DELETE went through the request hook and reached the upstream once"
+	);
+	assert!(
+		!deletes[0].contains_key("x-agent-secret"),
+		"the hook's header removal applies to the upstream DELETE"
+	);
+}
+
+#[tokio::test]
+async fn mcp_guardrails_rejected_session_delete_keeps_the_session() {
+	let (client, url, captured, _ext, _mock, _bind) =
+		session_guardrails_proxy(&[mcp::SESSION_DELETE_METHOD]).await;
+	let session = raw_initialize(&client, &url).await;
+	let upstream_before = captured.lock().unwrap().len();
+
+	let resp = client
+		.delete(&url)
+		.header("mcp-session-id", &session)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+	let body: serde_json::Value = resp.json().await.unwrap();
+	assert_eq!(body["error"]["message"], "denied by mock", "{body}");
+	assert!(
+		body.get("id").is_none_or(|id| id.is_null()),
+		"a DELETE has no JSON-RPC id to answer: {body}"
+	);
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		upstream_before,
+		"a rejected DELETE reaches no upstream"
+	);
+
+	let resp = mcp_json_post(
+		&client,
+		&url,
+		&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+	)
+	.header("mcp-session-id", &session)
+	.send()
+	.await
+	.unwrap();
+	assert_eq!(
+		resp.status(),
+		reqwest::StatusCode::OK,
+		"the session still works after a rejected DELETE"
+	);
+}
+
+#[tokio::test]
+async fn mcp_guardrails_session_stream_runs_request_hook() {
+	let (client, url, captured, _ext, _mock, _bind) = session_guardrails_proxy(&[]).await;
+	let session = raw_initialize(&client, &url).await;
+
+	let resp = client
+		.get(&url)
+		.header(http::header::ACCEPT.as_str(), "text/event-stream")
+		.header("mcp-session-id", &session)
+		.header("x-agent-secret", "s3cret")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), reqwest::StatusCode::OK);
+	drop(resp);
+
+	let streams = upstream_requests_for(&captured, mcp::SESSION_STREAM_METHOD);
+	assert_eq!(
+		streams.len(),
+		1,
+		"the GET went through the request hook and opened the upstream stream once"
+	);
+	assert!(
+		!streams[0].contains_key("x-agent-secret"),
+		"the hook's header removal applies to the upstream GET"
+	);
+}
+
+#[tokio::test]
+async fn mcp_guardrails_rejected_session_stream_opens_nothing() {
+	let (client, url, captured, _ext, _mock, _bind) =
+		session_guardrails_proxy(&[mcp::SESSION_STREAM_METHOD]).await;
+	let session = raw_initialize(&client, &url).await;
+	let upstream_before = captured.lock().unwrap().len();
+
+	let resp = client
+		.get(&url)
+		.header(http::header::ACCEPT.as_str(), "text/event-stream")
+		.header("mcp-session-id", &session)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+	let body: serde_json::Value = resp.json().await.unwrap();
+	assert_eq!(body["error"]["message"], "denied by mock", "{body}");
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		upstream_before,
+		"a rejected GET opens no upstream stream"
+	);
+}
+
 #[tokio::test]
 async fn mcp_guardrails_request_headers_visible_to_policy_server() {
 	use std::sync::Mutex as StdMutex;

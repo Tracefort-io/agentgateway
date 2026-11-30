@@ -644,8 +644,10 @@ impl ProxyError {
 			ProxyError::MCP(mcp::Error::Authorization(_, _, _)) => StatusCode::BAD_REQUEST,
 			ProxyError::MCP(mcp::Error::McpGuardrails { .. }) => StatusCode::OK,
 			// A rejected notification cannot be answered in JSON-RPC; MCP Streamable
-			// HTTP asks for an HTTP error status (for example 400) instead of 202.
-			ProxyError::MCP(mcp::Error::McpGuardrailsNotification(_)) => StatusCode::BAD_REQUEST,
+			// HTTP asks for an HTTP error status (for example 400) instead of 202. The
+			// same holds for a rejected session DELETE or stream GET, which carry no
+			// JSON-RPC message.
+			ProxyError::MCP(mcp::Error::McpGuardrailsWithoutId(_)) => StatusCode::BAD_REQUEST,
 			ProxyError::MCP(mcp::Error::RateLimited { .. }) => StatusCode::OK,
 		}
 	}

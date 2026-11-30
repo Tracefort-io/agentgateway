@@ -362,7 +362,17 @@ impl Session {
 
 	/// delete any active sessions
 	pub async fn delete_session(&self, parts: Parts) -> Result<Response, ProxyError> {
-		let ctx = IncomingRequestContext::new(&parts);
+		self
+			.delete_session_with_context(IncomingRequestContext::new(&parts))
+			.await
+	}
+
+	/// delete any active sessions, sending the upstream requests with ctx (for a
+	/// client's DELETE, the context the request-phase guardrail has mutated)
+	pub async fn delete_session_with_context(
+		&self,
+		ctx: IncomingRequestContext,
+	) -> Result<Response, ProxyError> {
 		let (log, _cel) = mcp::handler::setup_request_log(&ctx);
 		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
@@ -417,9 +427,24 @@ impl Session {
 		Ok(())
 	}
 
-	/// get_stream establishes a stream for server-sent messages
-	pub async fn get_stream(&self, parts: Parts) -> Result<Response, ProxyError> {
-		let ctx = IncomingRequestContext::new(&parts);
+	/// Opens a stream for server-sent messages on a client's GET. The request-phase
+	/// mcpGuardrails hook decides it first, like any message: a rejection opens nothing upstream.
+	pub async fn get_stream_for_client(
+		&self,
+		mut ctx: IncomingRequestContext,
+	) -> Result<Response, ProxyError> {
+		self
+			.relay
+			.run_guardrails_without_id(mcp::SESSION_STREAM_METHOD, &mut ctx)
+			.await
+			.map_err(mcp::Error::McpGuardrailsWithoutId)?;
+		self.get_stream(ctx).await
+	}
+
+	/// get_stream establishes a stream for server-sent messages, sending the
+	/// upstream requests with ctx (the context the request-phase guardrail has
+	/// mutated)
+	pub async fn get_stream(&self, ctx: IncomingRequestContext) -> Result<Response, ProxyError> {
 		let (log, _cel) = mcp::handler::setup_request_log(&ctx);
 		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
@@ -468,8 +493,8 @@ impl Session {
 				}
 				.into(),
 			),
-			Err(UpstreamError::McpGuardrailsNotification(rej)) => {
-				Err(mcp::Error::McpGuardrailsNotification(rej).into())
+			Err(UpstreamError::McpGuardrailsWithoutId(rej)) => {
+				Err(mcp::Error::McpGuardrailsWithoutId(rej).into())
 			},
 			Err(UpstreamError::InvalidRequest(message)) if req_id.is_some() && downstream_modern => {
 				Err(mcp::Error::InvalidParams(req_id, message).into())
@@ -1168,7 +1193,9 @@ impl SessionManager {
 		(sess, rx)
 	}
 
-	/// Deletion is best effort: upstream failures are not reported to the client, and a target
+	/// Ends a client's session on its DELETE. The request-phase mcpGuardrails hook decides it
+	/// first, like any message: a rejection keeps the session and forwards nothing. Once allowed,
+	/// deletion is best effort: upstream failures are not reported to the client, and a target
 	/// that fails to close keeps its upstream session until that target's own idle timeout.
 	pub async fn delete_session(
 		&self,
@@ -1176,13 +1203,18 @@ impl SessionManager {
 		builder: RelayInputs,
 		parts: Parts,
 	) -> Result<Option<Response>, mcp::Error> {
-		let ctx = IncomingRequestContext::new(&parts);
+		let mut ctx = IncomingRequestContext::new(&parts);
 		// Resume so a replica that never saw the session still closes its upstream sessions.
 		let Some(sess) = self.get_or_resume_session(id, builder, &ctx)? else {
 			return Ok(None);
 		};
+		sess
+			.relay
+			.run_guardrails_without_id(mcp::SESSION_DELETE_METHOD, &mut ctx)
+			.await
+			.map_err(mcp::Error::McpGuardrailsWithoutId)?;
 		self.sessions.write().expect("write lock").remove(id);
-		Ok(sess.delete_session(parts).await.ok())
+		Ok(sess.delete_session_with_context(ctx).await.ok())
 	}
 }
 

@@ -86,7 +86,12 @@ impl LegacySSEService {
 		let resp = session.send(ctx, message).await?;
 		if is_init {
 			trace!("received initialize request, establishing get stream");
-			let get_stream = session.get_stream(init_parts.unwrap()).await?;
+			// The gateway's own stream to its upstreams, after the client's initialize was decided.
+			let get_stream = session
+				.get_stream(crate::mcp::upstream::IncomingRequestContext::new(
+					&init_parts.unwrap(),
+				))
+				.await?;
 			if let Err(e) = session.forward_legacy_sse(get_stream).await {
 				return mcp::Error::EstablishGetStream(e.to_string()).into();
 			}
@@ -106,8 +111,14 @@ impl LegacySSEService {
 		let keep_alive = inputs.backend.sse_keep_alive;
 		let backend_id = inputs.backend_id.clone();
 		let (parts, _) = request.into_parts();
-		let ctx = crate::mcp::upstream::IncomingRequestContext::new(&parts);
+		let mut ctx = crate::mcp::upstream::IncomingRequestContext::new(&parts);
 		let relay = inputs.build(&ctx, None)?;
+		// The request-phase mcpGuardrails hook decides the stream, like any message, before a
+		// session exists; a rejection creates nothing.
+		relay
+			.run_guardrails_without_id(mcp::SESSION_STREAM_METHOD, &mut ctx)
+			.await
+			.map_err(mcp::Error::McpGuardrailsWithoutId)?;
 
 		// GET requests establish an SSE stream.
 		// We will return the sessionId, and all future responses will get sent on the rx channel to send to this channel.

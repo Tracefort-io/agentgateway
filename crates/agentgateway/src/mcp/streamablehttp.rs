@@ -291,7 +291,7 @@ impl StreamableHttpService {
 			return mcp::Error::UnknownSession.into();
 		};
 
-		session.get_stream(parts).await
+		session.get_stream_for_client(ctx).await
 	}
 
 	pub async fn handle_delete(

@@ -1943,10 +1943,24 @@ impl Relay {
 		notification: &ClientNotification,
 		ctx: &mut IncomingRequestContext,
 	) -> Result<(), UpstreamError> {
+		self
+			.run_guardrails_without_id(client_notification_method(notification), ctx)
+			.await
+			.map_err(UpstreamError::McpGuardrailsWithoutId)
+	}
+
+	/// Runs the request-phase mcpGuardrails hook, once, with every upstream, for a client
+	/// message that has no JSON-RPC id and no params: a notification, or the session DELETE
+	/// (mcp::SESSION_DELETE_METHOD) or stream GET (mcp::SESSION_STREAM_METHOD). Only a
+	/// rejection, returned as the policy's error, and header mutations take effect.
+	pub(crate) async fn run_guardrails_without_id(
+		&self,
+		method: &str,
+		ctx: &mut IncomingRequestContext,
+	) -> Result<(), rmcp::ErrorData> {
 		let Some(ext) = self.mcp_guardrails.as_ref() else {
 			return Ok(());
 		};
-		let method = client_notification_method(notification);
 		if !ext.runs_request(method) {
 			return Ok(());
 		}
@@ -1973,9 +1987,9 @@ impl Relay {
 				method,
 				code = rej.code.0,
 				message = %rej.message,
-				"mcpGuardrails: notification rejected",
+				"mcpGuardrails: rejected a message without id",
 			);
-			return Err(UpstreamError::McpGuardrailsNotification(rej));
+			return Err(rej);
 		}
 		Ok(())
 	}

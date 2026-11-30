@@ -56,6 +56,16 @@ pub enum FailureMode {
 
 pub(crate) const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_mins(30);
 
+/// The method the request-phase mcpGuardrails hook is called with for a client's HTTP DELETE
+/// that ends its session (MCP 2025-11-25 Streamable HTTP), which carries no JSON-RPC message.
+/// JSON-RPC 2.0 reserves method names that start with "rpc.", so no MCP method can take it.
+pub const SESSION_DELETE_METHOD: &str = "rpc.session.delete";
+
+/// The method the request-phase mcpGuardrails hook is called with for a client's HTTP GET that
+/// opens a stream for server messages (the streamable HTTP GET stream, or the legacy /sse
+/// stream), which carries no JSON-RPC message.
+pub const SESSION_STREAM_METHOD: &str = "rpc.session.stream";
+
 #[derive(Clone)]
 pub(crate) struct CachedRequest(pub rmcp::model::ClientJsonRpcMessage);
 
@@ -198,11 +208,12 @@ pub enum Error {
 		was_tool_call: bool,
 		downstream_modern: bool,
 	},
-	/// A client notification the request-phase mcpGuardrails hook rejected. It is
-	/// not forwarded; the client gets an HTTP error status, since a notification
-	/// cannot be answered with a JSON-RPC response (MCP Streamable HTTP).
-	#[error("mcpGuardrails rejected notification: {}", .0.message)]
-	McpGuardrailsNotification(rmcp::ErrorData),
+	/// A client message without a JSON-RPC id that the request-phase mcpGuardrails
+	/// hook rejected: a notification, or the session DELETE or stream GET. It is
+	/// not forwarded; the client gets an HTTP error status, since there is no
+	/// request to answer with a JSON-RPC response (MCP Streamable HTTP).
+	#[error("mcpGuardrails rejected: {}", .0.message)]
+	McpGuardrailsWithoutId(rmcp::ErrorData),
 	#[error("{}", .message.as_deref().unwrap_or("rate limit exceeded"))]
 	RateLimited {
 		request_id: RequestId,
@@ -273,7 +284,7 @@ impl Error {
 			| Error::InvalidParams(_, _) => return self.to_string().into(),
 			Error::PayloadTooLarge(_) => "request body too large",
 			Error::Unavailable(_, _) => "service unavailable",
-			Error::McpGuardrails { .. } | Error::McpGuardrailsNotification(_) => {
+			Error::McpGuardrails { .. } | Error::McpGuardrailsWithoutId(_) => {
 				"request rejected by guardrail"
 			},
 			Error::RateLimited { .. } => "rate limit exceeded",
@@ -318,8 +329,8 @@ impl Error {
 			} if rej.code != ErrorCode::INTERNAL_ERROR => {
 				return tool_error_body(request_id, rej.message.to_string(), *downstream_modern);
 			},
-			// A notification has no id: the policy's error goes back without one.
-			Error::McpGuardrailsNotification(rej) => {
+			// No JSON-RPC id to answer: the policy's error goes back without one.
+			Error::McpGuardrailsWithoutId(rej) => {
 				return serde_json::to_string(&JsonRpcError {
 					jsonrpc: Default::default(),
 					id: None,
