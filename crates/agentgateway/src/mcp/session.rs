@@ -48,6 +48,61 @@ pub struct Session {
 	// Stateless requests still use Session internally, but this ID is not an MCP protocol session
 	// ID: it is neither registered nor sent to the client and must not appear in access logs.
 	synthetic: bool,
+	// The authenticated client that created the session (client_owner); a session with an owner
+	// is used only by the same client. None leaves the session unbound.
+	owner: Option<Arc<str>>,
+}
+
+/// The authenticated client of a request, as a digest of every identity the gateway verified for
+/// it: the JWT's issuer and subject, the API key, the basic-auth user, and the SPIFFE ID of the
+/// client certificate. None when the request carries none of them. MCP (2025-11-25 security best
+/// practices, Session Hijacking) asks servers to bind session IDs to the authorized user and not
+/// to use sessions for authentication: a session ID alone must not let another client use it.
+pub(crate) fn client_owner(ctx: &IncomingRequestContext) -> Option<Arc<str>> {
+	let ext = ctx.extensions();
+	let mut parts: Vec<(&str, String)> = Vec::new();
+	if let Some(claims) = ext.get::<crate::http::jwt::Claims>() {
+		let claim = |name: &str| {
+			claims
+				.inner
+				.get(name)
+				.and_then(|v| v.as_str())
+				.unwrap_or_default()
+				.to_string()
+		};
+		parts.push(("jwt.iss", claim("iss")));
+		parts.push(("jwt.sub", claim("sub")));
+	}
+	if let Some(claims) = ext.get::<crate::http::apikey::Claims>() {
+		parts.push(("apikey", claims.key.sha256().as_str().to_string()));
+	}
+	if let Some(claims) = ext.get::<crate::http::basicauth::Claims>() {
+		parts.push(("basic", claims.username.to_string()));
+	}
+	if let Some(id) = ext
+		.get::<crate::transport::stream::TLSConnectionInfo>()
+		.and_then(|tls| tls.src_identity.as_ref())
+		.and_then(|identity| identity.spiffe_id.as_ref())
+	{
+		parts.push(("tls.spiffe_id", id.to_string()));
+	}
+	if parts.is_empty() {
+		return None;
+	}
+	let mut hash = crate::crypto::digest::Sha256::new();
+	for (label, value) in parts {
+		for field in [label.as_bytes(), value.as_bytes()] {
+			hash.update((field.len() as u64).to_le_bytes());
+			hash.update(field);
+		}
+	}
+	Some(hex::encode(hash.finalize()).into())
+}
+
+/// Whether the client of ctx may use a session owned by owner: any client for an unbound session,
+/// otherwise only the same one.
+fn owner_matches(owner: Option<&str>, ctx: &IncomingRequestContext) -> bool {
+	owner.is_none_or(|owner| client_owner(ctx).as_deref() == Some(owner))
 }
 
 #[derive(Debug, Clone)]
@@ -155,22 +210,11 @@ impl Session {
 					let res = self
 						.send_init_single(ctx.clone(), init_request, service_name)
 						.await;
-					if let Some(sessions) = self.relay.get_sessions() {
-						let s = http::sessionpersistence::SessionState::MCP(
-							http::sessionpersistence::MCPSessionState::new(
-								sessions,
-								self
-									.relay
-									.backend_id
-									.as_ref()
-									.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
-									.map(ToString::to_string),
-							),
-						);
-						if let Ok(id) = s.encode(&self.encoder) {
-							self.id = id.into();
-						}
+					let owner = client_owner(&ctx);
+					if let Some(id) = Self::encoded_id(&self.relay, &self.encoder, owner.as_deref()) {
+						self.id = id;
 					}
+					self.owner = owner;
 					Self::handle_error(Some(RequestId::Number(0)), res, false).await?;
 					// Now send the initialized notification
 					let _ = Self::handle_error(
@@ -218,6 +262,31 @@ impl Session {
 			},
 			other => Self::handle_error(req_id, other, true).await,
 		}
+	}
+
+	/// After initialize, when the upstreams hold sessions: the session ID encoding their state, so
+	/// another replica can resume it, bound to owner (the client that created the session). The
+	/// owner goes into the encoded state only with AES, since any client could rewrite a base64
+	/// one; the in-memory session is bound either way (Session::owner).
+	fn encoded_id(
+		relay: &Relay,
+		encoder: &http::sessionpersistence::Encoder,
+		owner: Option<&str>,
+	) -> Option<Arc<str>> {
+		let sessions = relay.get_sessions()?;
+		let encrypted = matches!(encoder, http::sessionpersistence::Encoder::Aes(_));
+		let s = http::sessionpersistence::SessionState::MCP(
+			http::sessionpersistence::MCPSessionState::new(
+				sessions,
+				relay
+					.backend_id
+					.as_ref()
+					.filter(|_| encrypted)
+					.map(ToString::to_string),
+			)
+			.with_owner(owner.filter(|_| encrypted).map(ToString::to_string)),
+		);
+		s.encode(encoder).ok().map(Into::into)
 	}
 
 	pub fn with_inputs(
@@ -583,6 +652,7 @@ impl Session {
 						self.strip_unsupported_client_capabilities(&mut ir.params.capabilities, &ctx);
 
 						let pv = ir.params.protocol_version.clone();
+						let owner = client_owner(&ctx);
 						let res = Box::pin(
 							self.relay.send_fanout(
 								r,
@@ -593,22 +663,10 @@ impl Session {
 							),
 						)
 						.await;
-						if let Some(sessions) = self.relay.get_sessions() {
-							let s = http::sessionpersistence::SessionState::MCP(
-								http::sessionpersistence::MCPSessionState::new(
-									sessions,
-									self
-										.relay
-										.backend_id
-										.as_ref()
-										.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
-										.map(ToString::to_string),
-								),
-							);
-							if let Ok(id) = s.encode(&self.encoder) {
-								self.id = id.into();
-							}
+						if let Some(id) = Self::encoded_id(&self.relay, &self.encoder, owner.as_deref()) {
+							self.id = id;
 						}
+						self.owner = owner;
 						res
 					},
 					ClientRequest::DiscoverRequest(_) => {
@@ -1055,6 +1113,7 @@ impl SessionManager {
 			return Ok(None);
 		};
 		if entry.backend_id != builder.backend_id
+			|| !owner_matches(entry.session.owner.as_deref(), ctx)
 			|| !entry
 				.session
 				.relay
@@ -1076,6 +1135,7 @@ impl SessionManager {
 	) -> Result<Option<Session>, mcp::Error> {
 		if let Some(s) = self.sessions.write().expect("poisoned").get_mut(id) {
 			if s.backend_id != builder.backend_id
+				|| !owner_matches(s.session.owner.as_deref(), ctx)
 				|| !s
 					.session
 					.relay
@@ -1102,6 +1162,10 @@ impl SessionManager {
 		{
 			return Ok(None);
 		}
+		// A session bound to its client resumes only for that client.
+		if !owner_matches(state.owner.as_deref(), ctx) {
+			return Ok(None);
+		}
 		let relay = builder.build(ctx, None)?;
 		if let Err(err) = relay.set_sessions(state.sessions) {
 			warn!("failed to resume session: {err}");
@@ -1114,6 +1178,7 @@ impl SessionManager {
 			tx: None,
 			synthetic: false,
 			encoder: self.encoder.clone(),
+			owner: state.owner.map(Into::into),
 		};
 		if session.has_connection_teardown() {
 			self.insert_session(backend_id, session.clone(), idle_ttl);
@@ -1125,13 +1190,14 @@ impl SessionManager {
 	pub fn create_session(&self, relay: Relay) -> Session {
 		let id = session_id();
 
-		// Do NOT insert yet
+		// Do NOT insert yet; initialize binds it to its client (Session::bind)
 		Session {
 			id: id.clone(),
 			relay: Arc::new(relay),
 			tx: None,
 			synthetic: false,
 			encoder: self.encoder.clone(),
+			owner: None,
 		}
 	}
 
@@ -1160,16 +1226,18 @@ impl SessionManager {
 			tx: None,
 			synthetic: true,
 			encoder: self.encoder.clone(),
+			owner: None,
 		}
 	}
 
-	/// create_legacy_session establishes a legacy SSE session.
-	/// These will have the ability to send messages to them via a channel.
+	/// create_legacy_session establishes a legacy SSE session, bound to owner (client_owner of the
+	/// client that opened it). These will have the ability to send messages to them via a channel.
 	pub fn create_legacy_session(
 		&self,
 		backend_id: ResourceName,
 		relay: Relay,
 		idle_ttl: Duration,
+		owner: Option<Arc<str>>,
 	) -> (Session, Receiver<ServerJsonRpcMessage>) {
 		let (tx, rx) = tokio::sync::mpsc::channel(64);
 		let id = session_id();
@@ -1179,6 +1247,7 @@ impl SessionManager {
 			tx: Some(tx),
 			synthetic: false,
 			encoder: self.encoder.clone(),
+			owner,
 		};
 		let mut sm = self.sessions.write().expect("write lock");
 		sm.insert(

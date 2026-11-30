@@ -10756,3 +10756,199 @@ async fn upstream_calls_proxy_grpc_policy() {
 		"application/grpc"
 	);
 }
+
+// A 64-hex AES-256 session key, so session IDs are encrypted and can be bound to their client.
+const BINDING_SESSION_KEY: &str =
+	"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+// Two replicas sharing a session key, each authenticating clients with a JWT on the route.
+async fn bound_session_replicas(mock: &MockServer) -> Vec<(TestBind, String)> {
+	let (jwks, _) = mcp_jwt_authentication(McpAuthenticationMode::Strict);
+	let mut replicas = Vec::new();
+	for _ in 0..2 {
+		let mut t = setup_proxy_test(
+			&serde_json::json!({"config": {"session": {"key": BINDING_SESSION_KEY}}}).to_string(),
+		)
+		.unwrap()
+		.with_mcp_backend_policies(mock.addr, true, false, vec![])
+		.with_bind(simple_bind())
+		.with_route(basic_route(mock.addr));
+		t.attach_route_policy(serde_json::json!({
+			"jwtAuth": {
+				"issuer": MCP_JWT_ISSUER,
+				"audiences": ["gateway"],
+				"jwks": jwks.to_string(),
+			}
+		}))
+		.await;
+		let io = t.serve_real_listener(BIND_KEY).await;
+		replicas.push((t, format!("http://{io}/mcp")));
+	}
+	replicas
+}
+
+fn agent_token(sub: &str) -> String {
+	crate::http::jwt::tests::build_signed_token_with_payload(
+		MCP_JWT_KID,
+		serde_json::json!({
+			"iss": MCP_JWT_ISSUER, "aud": ["gateway"], "sub": sub,
+			"exp": jsonwebtoken::get_current_timestamp() + 300,
+		}),
+	)
+}
+
+async fn bound_initialize(client: &reqwest::Client, url: &str, token: &str) -> String {
+	let resp = mcp_json_post(client, url, &mcp_initialize_body())
+		.bearer_auth(token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(resp.status(), reqwest::StatusCode::OK, "initialize");
+	resp
+		.headers()
+		.get("mcp-session-id")
+		.expect("stateful session id")
+		.to_str()
+		.unwrap()
+		.to_string()
+}
+
+async fn bound_list_tools(
+	client: &reqwest::Client,
+	url: &str,
+	token: &str,
+	session: &str,
+) -> reqwest::StatusCode {
+	mcp_json_post(
+		client,
+		url,
+		&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+	)
+	.bearer_auth(token)
+	.header("mcp-session-id", session)
+	.send()
+	.await
+	.unwrap()
+	.status()
+}
+
+#[tokio::test]
+async fn mcp_session_is_bound_to_its_client() {
+	let mock = mock_streamable_http_server(true).await;
+	let replicas = bound_session_replicas(&mock).await;
+	let client = reqwest::Client::new();
+	let (owner, other) = (agent_token("agent-a"), agent_token("agent-b"));
+	let session = bound_initialize(&client, &replicas[0].1, &owner).await;
+
+	let http::sessionpersistence::SessionState::MCP(state) =
+		http::sessionpersistence::SessionState::decode(
+			&session,
+			&http::sessionpersistence::Encoder::aes(BINDING_SESSION_KEY).unwrap(),
+		)
+		.unwrap()
+	else {
+		panic!("expected MCP session state");
+	};
+	assert!(
+		state.owner.is_some(),
+		"the encrypted session ID names its client"
+	);
+
+	struct Case {
+		name: &'static str,
+		replica: usize,
+		token: String,
+		want: reqwest::StatusCode,
+	}
+	let cases = [
+		Case {
+			name: "another client, same replica",
+			replica: 0,
+			token: other.clone(),
+			want: reqwest::StatusCode::NOT_FOUND,
+		},
+		Case {
+			name: "another client, another replica (resume)",
+			replica: 1,
+			token: other.clone(),
+			want: reqwest::StatusCode::NOT_FOUND,
+		},
+		Case {
+			name: "the owner, same replica",
+			replica: 0,
+			token: owner.clone(),
+			want: reqwest::StatusCode::OK,
+		},
+		Case {
+			name: "the owner, another replica (resume)",
+			replica: 1,
+			token: owner.clone(),
+			want: reqwest::StatusCode::OK,
+		},
+	];
+	for case in cases {
+		assert_eq!(
+			bound_list_tools(&client, &replicas[case.replica].1, &case.token, &session).await,
+			case.want,
+			"{}",
+			case.name
+		);
+	}
+
+	let get = client
+		.get(&replicas[1].1)
+		.header(http::header::ACCEPT.as_str(), "text/event-stream")
+		.bearer_auth(&other)
+		.header("mcp-session-id", &session)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(
+		get.status(),
+		reqwest::StatusCode::NOT_FOUND,
+		"another client cannot open the session's stream"
+	);
+
+	let delete = client
+		.delete(&replicas[0].1)
+		.bearer_auth(&other)
+		.header("mcp-session-id", &session)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(delete.status(), reqwest::StatusCode::ACCEPTED);
+	assert_eq!(
+		bound_list_tools(&client, &replicas[0].1, &owner, &session).await,
+		reqwest::StatusCode::OK,
+		"another client's DELETE does not end the session"
+	);
+}
+
+#[test]
+fn client_owner_digests_the_verified_identities() {
+	let ctx_with = |sub: Option<&str>| {
+		let mut parts = ::http::Request::new(()).into_parts().0;
+		if let Some(sub) = sub {
+			let mut claims = crate::http::jwt::Claims::default();
+			claims.inner.insert("iss".into(), MCP_JWT_ISSUER.into());
+			claims.inner.insert("sub".into(), sub.into());
+			parts.extensions.insert(claims);
+		}
+		crate::mcp::upstream::IncomingRequestContext::new(&parts)
+	};
+	let a = crate::mcp::session::client_owner(&ctx_with(Some("agent-a")));
+	assert!(a.is_some());
+	assert_eq!(
+		a,
+		crate::mcp::session::client_owner(&ctx_with(Some("agent-a")))
+	);
+	assert_ne!(
+		a,
+		crate::mcp::session::client_owner(&ctx_with(Some("agent-b")))
+	);
+	assert_eq!(
+		crate::mcp::session::client_owner(&ctx_with(None)),
+		None,
+		"an unauthenticated request has no owner, so its session stays unbound"
+	);
+}

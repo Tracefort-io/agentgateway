@@ -122,9 +122,10 @@ impl LegacySSEService {
 
 		// GET requests establish an SSE stream.
 		// We will return the sessionId, and all future responses will get sent on the rx channel to send to this channel.
+		let owner = session::client_owner(&ctx);
 		let (session, rx) = self
 			.session_manager
-			.create_legacy_session(backend_id, relay, idle_ttl);
+			.create_legacy_session(backend_id, relay, idle_ttl, owner);
 		let mut base_url = parts
 			.extensions
 			.get::<filters::OriginalUrl>()

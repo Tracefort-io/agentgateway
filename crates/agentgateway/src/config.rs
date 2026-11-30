@@ -1210,7 +1210,7 @@ pub async fn ensure_session_key(
 				crate::http::sessionpersistence::Encoder::aes(&key).ctx("invalid generated session key")?;
 		},
 		None => warn!(
-			"no session key configured; MCP session IDs are not encrypted. Set SESSION_KEY or config.session.key"
+			"no session key configured; MCP session IDs are not encrypted, and a session resumed from its ID is not bound to the client that created it. Set SESSION_KEY or config.session.key"
 		),
 	}
 	Ok(())

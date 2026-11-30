@@ -39,6 +39,11 @@ pub struct MCPSessionState {
 	/// Only set with AES encoding, since base64 session IDs would expose backend names to clients.
 	#[serde(default, rename = "k", skip_serializing_if = "Option::is_none")]
 	pub backend: Option<String>,
+	/// Digest of the authenticated client that created the session. If set, using the session
+	/// requires the same client. Only set with AES encoding, since a base64 session ID could be
+	/// rewritten by any client to name itself.
+	#[serde(default, rename = "o", skip_serializing_if = "Option::is_none")]
+	pub owner: Option<String>,
 }
 
 fn session_id() -> String {
@@ -56,7 +61,13 @@ impl MCPSessionState {
 			sessions,
 			random_identifier,
 			backend,
+			owner: None,
 		}
+	}
+
+	pub fn with_owner(mut self, owner: Option<String>) -> Self {
+		self.owner = owner;
+		self
 	}
 }
 
